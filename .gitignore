@@ -1,0 +1,13 @@
+.gradle/
+**/build/
+.idea/
+local.properties
+.env
+.env.*
+!*.example
+node_modules/
+dist/
+*.keystore
+*.jks
+service-account*.json
+
