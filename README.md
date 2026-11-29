@@ -4,9 +4,13 @@ Pierce is an Android personal assistant that brings together voice, a daily brie
 
 ## What exists now
 
-- Android app with push-to-talk voice, animated orb, live transcription, TTS responses, and local settings (assistant name, server URL, pairing code, reduce motion).
-- TypeScript backend with WebSocket voice session (`/api/voice`), pairing-by-code, Ollama agent bridge, action policy, and briefing endpoints.
-- Conversation history per session with turn limit. Real cancellation of in-flight model responses.
+- Android app with push-to-talk voice, animated orb, live transcription, streaming responses, TTS, local chat persistence, and local settings (assistant name, server URL, pairing code, reduce motion).
+- TypeScript backend with WebSocket voice session (`/api/voice`), pairing-by-code, action policy, and briefing endpoints.
+- Gemini as the model provider (`GEMINI_API_KEY` in `backend/.env`) with SSE streaming and multi-model fallback.
+- **Memory Manager**: automatic extraction of memories as *pending proposals* the user approves, edits or rejects from the app (`/api/memory/*`, storage in `backend/data/memory.json`). Nothing reaches permanent memory without explicit approval.
+- **Context Manager**: per-query context selection (personal, active projects, operational always included; knowledge only when relevant; other sessions' conversations for continuity).
+- **Structured interfaces**: the model can end answers with a validated JSON fence (`task_list`, `plan`, `learning_route`, `progress`, `summary`, `objectives`, `memory_proposals`) rendered as native Compose components on Android — never arbitrary HTML.
+- Conversation history per session with turn limit and persistence across backend restarts. Real cancellation of in-flight model responses.
 - Architecture, data model and build plan in `docs/`.
 
 ## Hardware reference (este desarrollo)
@@ -33,9 +37,12 @@ Pierce is an Android personal assistant that brings together voice, a daily brie
 ```bash
 cd backend
 npm install
-npm run check        # TypeScript type check
+npm run check        # TypeScript type check (src + tests)
+npm test             # memory, structured blocks, context, action policy
 npm run dev          # start orchestrator on http://0.0.0.0:8787
 ```
+
+On startup the backend prints the pairing code. Memory endpoints require the `x-pierce-code` header with that code. Set `MEMORY_EXTRACT=0` to disable automatic memory extraction during development.
 
 ### Android
 
@@ -48,4 +55,11 @@ The app starts with mock data. OAuth connections, real weather, voice sessions a
 
 ## Milestone status
 
-See `docs/build-plan.md`. Milestone 0 (foundation) is complete; Milestone 1 (briefing) is next.
+See `docs/build-plan.md`. Milestone 0 (foundation) is complete, plus Pierce Core stabilisation (streaming fixes, memory manager, context manager, structured interfaces). Milestone 1 (briefing) is next.
+
+## Known gaps / next steps
+
+- Tool Registry and Agent Runtime (typed tools behind policy) not yet built; task/calendar writes still go through the simple actions router.
+- Persistent scheduled tasks (briefing at 05:55) are designed but not implemented.
+- Android has no ViewModel layer yet; state lives in `ChatStore`/composition. Notifications and wake word are pending.
+- No external integrations (Calendar, Tasks, Notion, WhatsApp) wired yet; weather endpoint exists as read-only example.

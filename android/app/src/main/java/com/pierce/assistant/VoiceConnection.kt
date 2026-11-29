@@ -19,6 +19,7 @@ class VoiceConnection(
         fun onAssistantState(state: String)
         fun onTextDelta(text: String)
         fun onAssistantMessage(text: String)
+        fun onAssistantContent(blocksJson: String)
         fun onError(message: String)
         fun onDisconnected()
     }
@@ -64,11 +65,17 @@ class VoiceConnection(
                     "assistant.state" -> post { onAssistantState(event.optString("state", "idle")) }
                     "assistant.text.delta" -> post { onTextDelta(event.optString("text")) }
                     "assistant.message" -> post { onAssistantMessage(event.optString("text")) }
+                    "assistant.content" -> post {
+                        onAssistantContent(event.optJSONArray("blocks")?.toString() ?: "[]")
+                    }
                     "error" -> post { onError(event.optString("message", "Falló la conexión con Pierce.")) }
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                // The session is dead: drop the authenticated flag so sendText
+                // cannot report success against a broken socket.
+                authenticated = false
                 post { onError("No pude conectar con la PC. Revisá que esté encendida, en la misma red y que Pierce esté iniciado.") }
                 post { onDisconnected() }
             }

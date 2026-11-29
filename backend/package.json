@@ -7,7 +7,8 @@
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
     "build": "tsc --project tsconfig.json",
-    "check": "tsc --noEmit --project tsconfig.json"
+    "check": "tsc --noEmit --project tsconfig.json && tsc --noEmit --project tsconfig.test.json",
+    "test": "tsx tests/actionPolicy.test.ts && tsx tests/memory.test.ts && tsx tests/structured.test.ts && tsx tests/context.test.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",

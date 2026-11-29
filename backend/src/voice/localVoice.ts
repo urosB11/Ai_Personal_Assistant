@@ -1,7 +1,17 @@
-import { randomInt, timingSafeEqual } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { IncomingMessage, Server } from "node:http";
 import { URL } from "node:url";
 import WebSocket, { WebSocketServer } from "ws";
+import { gatherContext, renderSystemPrompt } from "../core/context/contextManager.js";
+import { extractProposalInputs } from "../core/memory/extract.js";
+import { createProposal } from "../core/memory/service.js";
+import type { MemoryStore } from "../core/memory/store.js";
+import type { ConversationStore } from "../core/conversations/store.js";
+import { matchesPairingCode } from "../core/security/pairing.js";
+import { hydrateBlocks, type StructuredBlock } from "../core/structured/blocks.js";
+import { parseStructuredResponse } from "../core/structured/parse.js";
+import { createGeminiProvider } from "../providers/gemini.js";
+import type { ProviderMessage, ProviderMessageRole } from "../providers/provider.js";
 
 type ClientEvent =
   | { type: "authenticate"; pairingCode: string }
@@ -14,22 +24,32 @@ type ServerEvent =
   | { type: "assistant.state"; state: "thinking" | "speaking" | "idle" }
   | { type: "assistant.text.delta"; text: string }
   | { type: "assistant.message"; text: string }
+  | { type: "assistant.content"; blocks: StructuredBlock[] }
   | { type: "error"; code: string; message: string };
+
+export type VoiceDeps = {
+  memoryStore: MemoryStore;
+  conversationStore: ConversationStore;
+};
+
+type HistoryEntry = { role: "user" | "assistant"; content: string };
 
 const MAX_MESSAGE_LENGTH = 4_000;
 const MAX_HISTORY_TURNS = 6;
-const MODEL = process.env.OLLAMA_MODEL ?? "qwen3:4b";
-const OLLAMA_URL = (process.env.OLLAMA_BASE_URL ?? "http://127.0.0.1:11434").replace(/\/$/, "");
-const PAIRING_CODE = process.env.PIERCE_PAIRING_CODE ?? randomInt(100_000, 1_000_000).toString();
+
+// Memory extraction runs in the background of the conversation (fire and
+// forget, throttled, failures swallowed) so proposals are created without
+// blocking or breaking the reply.
+const MEMORY_EXTRACT_ENABLED = (process.env.MEMORY_EXTRACT ?? "true").toLowerCase() !== "false";
+const MEMORY_EXTRACT_MIN_INTERVAL_MS = Number(process.env.MEMORY_EXTRACT_MIN_INTERVAL_MS ?? 45_000);
+const MEMORY_EXTRACT_FAILURE_COOLDOWN_MS = 5 * 60_000;
+let lastExtractionAttemptAt = 0;
+let extractionInFlight = false;
+
+const provider = createGeminiProvider();
 
 function send(socket: WebSocket, event: ServerEvent): void {
   if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(event));
-}
-
-function matchesPairingCode(candidate: string): boolean {
-  const expected = Buffer.from(PAIRING_CODE);
-  const provided = Buffer.from(candidate);
-  return expected.length === provided.length && timingSafeEqual(expected, provided);
 }
 
 function parseClientEvent(data: WebSocket.RawData): ClientEvent | undefined {
@@ -50,86 +70,66 @@ function parseClientEvent(data: WebSocket.RawData): ClientEvent | undefined {
   return undefined;
 }
 
-async function answerWithOllama(
+async function answerWithGemini(
   text: string,
+  systemPrompt: string,
   onDelta: (delta: string) => void,
-  signal?: AbortSignal,
-  history: Array<{ role: "user" | "assistant"; content: string }> = []
+  signal: AbortSignal,
+  history: HistoryEntry[]
 ): Promise<string> {
-  const messages = [
-    {
-      role: "system",
-      content: "Sos Pierce, un asistente personal en español rioplatense. Respondé con claridad y brevedad. Todavía no tenés conectadas agenda, tareas, clima ni Notion: no inventes datos ni afirmes que realizaste acciones. Si te piden una acción externa, explicá que esa herramienta aún no está conectada."
-    },
-    ...history,
+  const system: ProviderMessage = { role: "system", content: systemPrompt };
+
+  const messages: ProviderMessage[] = [
+    system,
+    ...history.map((m) => ({
+      role: (m.role === "assistant" ? "model" : m.role) as ProviderMessageRole,
+      content: m.content
+    })),
     { role: "user", content: text }
   ];
-  const response = await fetch(`${OLLAMA_URL}/api/chat`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      model: MODEL,
-      stream: true,
-      messages
-    }),
-    signal: signal ?? AbortSignal.timeout(120_000)
-  });
 
-  if (!response.ok || !response.body) {
-    throw new Error(`Ollama respondió con HTTP ${response.status}.`);
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let completeText = "";
-
-  while (true) {
-    if (signal?.aborted) {
-      throw new DOMException("Aborted", "AbortError");
-    }
-    const { done, value } = await reader.read();
-    buffer += decoder.decode(value, { stream: !done });
-    const rows = buffer.split("\n");
-    buffer = rows.pop() ?? "";
-
-    for (const row of rows) {
-      if (!row.trim()) continue;
-      const chunk = JSON.parse(row) as { message?: { content?: string }; done?: boolean; error?: string };
-      if (chunk.error) throw new Error(chunk.error);
-      const delta = chunk.message?.content ?? "";
-      if (delta) {
-        completeText += delta;
-        onDelta(delta);
-      }
-    }
-    if (done) break;
-  }
-
-  if (buffer.trim()) {
-    const chunk = JSON.parse(buffer) as { message?: { content?: string }; error?: string };
-    if (chunk.error) throw new Error(chunk.error);
-    const delta = chunk.message?.content ?? "";
-    if (delta) {
-      completeText += delta;
-      onDelta(delta);
-    }
-  }
-  return completeText.trim();
+  return provider.generateStream(messages, onDelta, signal);
 }
 
-export async function isOllamaAvailable(): Promise<boolean> {
+/**
+ * Best-effort extraction of durable facts from the current exchange.
+ * Never throws: memory capture must not affect the conversation flow.
+ */
+async function maybeExtractMemory(
+  deps: VoiceDeps,
+  history: HistoryEntry[],
+  sessionId: string
+): Promise<void> {
+  if (!MEMORY_EXTRACT_ENABLED || extractionInFlight || history.length < 2) return;
+  const now = Date.now();
+  if (now < lastExtractionAttemptAt) return;
+  if (now - lastExtractionAttemptAt < MEMORY_EXTRACT_MIN_INTERVAL_MS) return;
+
+  extractionInFlight = true;
+  lastExtractionAttemptAt = now;
   try {
-    const response = await fetch(`${OLLAMA_URL}/api/tags`, { signal: AbortSignal.timeout(1_500) });
-    if (!response.ok) return false;
-    const payload = await response.json() as { models?: Array<{ name: string }> };
-    return payload.models?.some((model) => model.name === MODEL || model.name.startsWith(`${MODEL}:`)) ?? false;
-  } catch {
-    return false;
+    const snapshot = history.map((entry) => ({ ...entry }));
+    const inputs = await extractProposalInputs(snapshot, provider, AbortSignal.timeout(30_000));
+    let created = 0;
+    for (const input of inputs) {
+      const outcome = await createProposal(deps.memoryStore, input, {
+        type: "extraction",
+        sessionId
+      });
+      if (outcome.status === "created") created += 1;
+    }
+    if (created > 0) {
+      console.log(`[memory] ${created} propuesta(s) de recuerdo de la sesión ${sessionId.slice(0, 8)}`);
+    }
+  } catch (error) {
+    console.warn(`[memory] extracción omitida: ${error instanceof Error ? error.message : error}`);
+    lastExtractionAttemptAt = Date.now() + MEMORY_EXTRACT_FAILURE_COOLDOWN_MS;
+  } finally {
+    extractionInFlight = false;
   }
 }
 
-export function attachLocalVoiceSocket(server: Server): void {
+export function attachLocalVoiceSocket(server: Server, deps: VoiceDeps): void {
   const webSockets = new WebSocketServer({ noServer: true, maxPayload: 32_768 });
 
   server.on("upgrade", (request: IncomingMessage, socket, head) => {
@@ -147,7 +147,8 @@ export function attachLocalVoiceSocket(server: Server): void {
     let authenticated = false;
     let busy = false;
     let controller: AbortController | null = null;
-    const history: Array<{ role: "user" | "assistant"; content: string }> = [];
+    const sessionId = randomUUID();
+    const history: HistoryEntry[] = [];
     send(socket, { type: "auth.required" });
 
     socket.on("message", async (raw) => {
@@ -198,25 +199,52 @@ export function attachLocalVoiceSocket(server: Server): void {
       busy = true;
       send(socket, { type: "assistant.state", state: "thinking" });
       try {
-        history.push({ role: "user", content: text });
-        const answer = await answerWithOllama(text, (delta) => send(socket, { type: "assistant.text.delta", text: delta }), controller.signal, history);
+        // Context is selected for this specific query; the current message is
+        // NOT pushed into history here — answerWithGemini appends it once, so
+        // it can never be duplicated in the prompt.
+        const context = gatherContext(text, { excludeSessionId: sessionId }, deps);
+        const systemPrompt = renderSystemPrompt(context);
+
+        const answer = await answerWithGemini(
+          text,
+          systemPrompt,
+          (delta) => send(socket, { type: "assistant.text.delta", text: delta }),
+          controller.signal,
+          history
+        );
         if (!answer) throw new Error("El modelo no devolvió una respuesta.");
-        history.push({ role: "assistant", content: answer });
+
+        const parsed = parseStructuredResponse(answer);
+        const blocks = hydrateBlocks(parsed.blocks, deps.memoryStore);
+        const finalText = parsed.text || (blocks.length > 0 ? "Te preparé esto." : answer);
+
+        history.push({ role: "user", content: text });
+        history.push({ role: "assistant", content: finalText });
         trimHistory(history);
-        send(socket, { type: "assistant.message", text: answer });
+        await deps.conversationStore.append(sessionId, "user", text);
+        await deps.conversationStore.append(sessionId, "assistant", finalText);
+
+        send(socket, { type: "assistant.message", text: finalText });
+        if (blocks.length > 0) {
+          send(socket, { type: "assistant.content", blocks });
+        }
         send(socket, { type: "assistant.state", state: "speaking" });
+
+        void maybeExtractMemory(deps, history, sessionId);
       } catch (error) {
         if ((error as Error).name === "AbortError") {
           send(socket, { type: "assistant.state", state: "idle" });
           controller = null;
           return;
         }
-        const message = error instanceof Error ? error.message : "Error inesperado del modelo local.";
+        const message = error instanceof Error ? error.message : "Error inesperado del asistente.";
         send(socket, {
           type: "error",
-          code: "local_model_unavailable",
-          message: message.includes("fetch failed") || message.includes("ECONNREFUSED")
-            ? "No encuentro Ollama en la PC. Abrilo e instalá el modelo configurado."
+          code: "model_unavailable",
+          message: message.includes("429")
+            ? "Llegué al límite diario de consultas gratuitas de Gemini. Probá más tarde o a la mañana."
+            : message.includes("clave de API")
+            ? "La clave de Gemini no está bien configurada en la PC."
             : message
         });
         send(socket, { type: "assistant.state", state: "idle" });
@@ -228,12 +256,8 @@ export function attachLocalVoiceSocket(server: Server): void {
   });
 }
 
-function trimHistory(history: Array<{ role: "user" | "assistant"; content: string }>): void {
+function trimHistory(history: HistoryEntry[]): void {
   while (history.length > MAX_HISTORY_TURNS * 2) {
     history.shift();
   }
-}
-
-export function getLocalPairingCode(): string {
-  return PAIRING_CODE;
 }

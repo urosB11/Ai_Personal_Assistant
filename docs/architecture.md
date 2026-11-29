@@ -14,11 +14,14 @@ Android app
            ▼
 Orchestration service (PC local, red Wi-Fi de casa)
   ├── acción y política de aprobación
-  ├── sesiones de agente con Ollama (modelo local)
-  ├── historial de conversación por sesión
+  ├── proveedor Gemini (streaming SSE, fallback entre modelos)
+  ├── Pierce Core: contexto por consulta + bloques estructurados
+  ├── Memory Manager (propuestas de recuerdo con aprobación)
+  ├── historial de conversación por sesión (persistente)
+  ├── API REST: /api/memory, /api/actions, /api/briefing
   ├── Google Calendar y Tasks (lectura, pendiente)
   ├── Notion proyectos (lectura, pendiente)
-  ├── clima Open-Meteo Córdoba Capital (pendiente)
+  ├── clima Open-Meteo Córdoba Capital (lectura)
   └── WhatsApp Business (más adelante)
            │
            ▼
@@ -29,7 +32,8 @@ Google · Notion · Weather provider · WhatsApp Business Platform
 
 - La app Android usa reconocimiento de voz on-device (`SpeechRecognizer`) y TTS del teléfono.
 - El audio **no sale del teléfono** antes de la activación. Los textos y eventos viajan por WebSocket a la PC local.
-- La PC ejecuta Ollama con un modelo local para entender pedidos y responder.
+- El backend ejecuta el modelo Gemini en la PC local (clave en `backend/.env`, nunca en la app). La respuesta hace streaming por WebSocket y admite corte/cancelación real.
+- El proveedor normaliza los eventos SSE (`alt=sse`), descarta razonamientos (`thought`) y hace fallback entre `GEMINI_MODELS` sin duplicar texto ya emitido.
 - VibeVoice / VibeASR quedan como perfil opcional de calidad, solo tras benchmark en el dispositivo objetivo.
 
 ## Fuentes de verdad
@@ -67,6 +71,26 @@ El detector de palabra de activación solo corre localmente. Detecta una frase f
 ## WhatsApp
 
 El acceso programático directo a mensajes se construye solo a través de la plataforma oficial de WhatsApp Business. La cuenta personal de WhatsApp no se raspa ni se automatiza. Antes de que esa integración exista, Pierce puede redactar una respuesta y pasársela a WhatsApp para que el usuario la envíe.
+
+## Memoria (Memory Manager)
+
+- El usuario es dueño de la memoria. Pierce **solo propone**: tras cada respuesta, un extractor (fire-and-forget, con throttle y cooldown) genera *propuestas pendientes* en cinco categorías: `personal`, `project`, `conversational`, `operational`, `knowledge`.
+- Nada pasa a memoria permanente sin aprobación explícita. La app Android muestra un banner con las propuestas y permite aprobar, rechazar o editar cada una.
+- Solo los recuerdos aprobados se guardan en `backend/data/memory.json` (escritura atómica con respaldo ante corrupción). Se conservan origen, categoría y fechas.
+- API REST protegida por header `x-pierce-code`: `GET/POST/PATCH/DELETE /api/memory/proposals`, `GET /api/memory/summary/daily`, `GET /api/memory/search`, CRUD de memorias aprobadas.
+- Los duplicados no se re-proponean (tampoco si fueron rechazados antes). El prompt diario agrupa pendientes por categoría.
+
+## Context Manager
+
+- El contexto se selecciona **por consulta**, no se envía todo: datos personales, proyectos activos y pendientes operativos entran siempre (acotados); conocimiento solo si la pregunta matchea por tokens; conversaciones de otras sesiones solo para continuidad.
+- `renderSystemPrompt` arma el prompt de sistema con persona, contexto seleccionado y el protocolo de bloques estructurados.
+- El recuento de propuestas pendientes se informa al modelo para que pueda invitar a revisarlas.
+
+## Interfaces estructuradas
+
+- El modelo termina la respuesta con un fence ```` ```json ```` que contiene `{"blocks":[...]}`. El backend lo parsea y valida con Zod; los tipos inválidos se descartan y la prosa se conserva.
+- Tipos de bloque: `task_list`, `plan`, `learning_route`, `progress`, `summary`, `objectives`, `memory_proposals`. El bloque `memory_proposals` se hidrata en servidor con los datos reales de la store (nunca los inventa el modelo).
+- En Android, `StructuredBlocksView.kt` renderiza cada tipo como componente Compose nativo. Jamás se evalúa HTML ni código arbitrario; un fence malformado o truncado simplemente no se muestra crudo.
 
 ## Privacidad
 

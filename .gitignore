@@ -1,5 +1,6 @@
 .gradle/
 **/build/
+.kotlin/
 .idea/
 local.properties
 .env
@@ -7,6 +8,8 @@ local.properties
 !*.example
 node_modules/
 dist/
+backend/data/*
+!backend/data/.gitkeep
 *.keystore
 *.jks
 service-account*.json
